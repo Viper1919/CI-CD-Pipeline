@@ -1,1 +1,203 @@
-# A CI/CD Pipeline written from scratch using Go, Postgres, React, and Kubernetes, and Docker. 
+# CI/CD Pipeline (from scratch)
+
+A CI/CD pipeline built from scratch as a learning project — Go, Docker, Postgres,
+React, and Kubernetes. The goal is to understand the fundamentals that govern
+these systems, not to ship a product: a webhook triggers a pipeline, a **runner**
+executes jobs in containers, results and logs are surfaced, and the whole thing
+is deployable to a cluster.
+
+> The **runner is the heart of the system** and was built first on purpose —
+> working out what it means to "run a job" clarifies the data model, the webhook
+> payload handling, and the frontend vocabulary that follow.
+
+---
+
+## Repository layout
+
+```
+runner/              The job runner (this is the core deliverable)
+  main.go            CLI entry point + Ctrl-C / signal handling
+  spec.go            The job spec schema (our user-facing contract) + loader
+  runner.go          The Docker translation layer (spec -> Docker Engine API)
+  examples/          Sample job specs you can run
+    hello.json       Happy path (single step, v1 flat form)
+    failing.json     Demonstrates stop-on-failure + non-zero exit code
+    workspace.json   Multi-step job sharing a workspace across two images
+WebhookServer/       HTTP webhook receiver (early scaffold)
+  server.go
+CLAUDE.md            Design notes / project journal
+go.mod
+```
+
+---
+
+## The runner
+
+### What it does
+
+Given a JSON **job spec** (one or more **steps**), the runner:
+
+1. Reaps any leftover ("zombie") containers and workspace volumes from a previous
+   crashed run.
+2. Creates one shared **workspace volume** for the job.
+3. For each step in order: ensures the step's image is present (pulling if not),
+   creates a container that mounts the workspace at `/workspace` (also its working
+   directory) and runs the step's commands under `sh -c`, and streams the
+   container's stdout/stderr to your terminal in real time.
+4. Waits for each container to exit. A step exiting non-zero **aborts the job**
+   (remaining steps are skipped); the failing exit code becomes the runner's.
+5. Prints a clear **PASS/FAIL** line and exits with that code.
+6. **Always** removes each step's container and the workspace volume on the way
+   out — success, failure, error, or Ctrl-C.
+
+### Architecture: a translation layer
+
+The runner sits between two schemas:
+
+- **The job spec** — the schema *we* author and expose to users (our contract).
+- **The Docker Engine API** — the schema *Docker* exposes to us.
+
+The runner's entire job is translating the first into the second. Keeping that
+boundary clean (`spec.go` knows nothing about Docker; `runner.go` does all the
+translating) is what will later let us swap the Docker backend for Kubernetes
+pods by rewriting only `runner.go`.
+
+Three concrete translation decisions worth knowing:
+
+- **Commands → `Cmd`.** A step's list of shell command lines is joined and run
+  as a single `sh -c` script prefixed with `set -e`, so the step **stops at the
+  first failing command** (the standard CI expectation). This requires `sh` in
+  the image — so `scratch`/distroless images won't work (documented constraint).
+- **Steps → containers + a shared volume.** Each step runs in its own container,
+  but all of a job's steps mount the same Docker **named volume** at `/workspace`
+  (their working directory). That is how a build step's output survives into a
+  later test step — even when the two steps use different images. The volume is
+  created per job and removed on the way out.
+- **Exit code passthrough.** The runner exits with the failing step's exit code
+  (or `0`), so it composes with shells and other CI tooling (`0` == pass).
+
+### Robustness (why the runner is "autonomous")
+
+The Docker **daemon**, not the runner process, owns a container's lifecycle. That
+creates two hazards this runner handles explicitly:
+
+- **Ctrl-C / SIGTERM** are caught (`signal.NotifyContext`) and turned into context
+  cancellation instead of an abrupt process kill. The runner then stops and
+  removes the container itself rather than orphaning it. A *second* Ctrl-C still
+  force-quits, so you're never stuck.
+- **Guaranteed teardown** runs via `defer` on a **fresh context** — because the
+  run context is already cancelled after Ctrl-C, reusing it would make every
+  cleanup call fail and leak the container.
+- **Zombie sweep.** Every container *and workspace volume* we create is tagged
+  with the label `io.cicd.runner=true`. On startup the runner finds and removes
+  any leftovers from a previous run that was hard-killed before cleanup could
+  run. The label scope means it can never touch resources belonging to other
+  tools.
+
+### Job spec schema (v2)
+
+A job is a list of **steps**, each its own image and commands, all sharing one
+workspace:
+
+```json
+{
+  "name": "build-and-test",
+  "steps": [
+    { "name": "build", "image": "alpine:3.20", "commands": ["echo hi > out.txt"] },
+    { "name": "test",  "image": "busybox:1.36", "commands": ["cat out.txt"] }
+  ]
+}
+```
+
+| Field           | Meaning                                                       |
+|-----------------|---------------------------------------------------------------|
+| `name`          | Optional label for the job / step (used in logs).             |
+| `steps`         | Ordered list of steps to run (required, at least one).        |
+| `steps[].image` | Container image reference for the step (required).            |
+| `steps[].user`  | Override the image's default user (`name`/`uid[:gid]`). Empty = image default (usually root). |
+| `steps[].commands` | Ordered shell command lines to run in the step (required, at least one). |
+
+Unknown fields are rejected (strict parsing) so a typo fails loudly instead of
+being silently ignored.
+
+> **Backward compatibility:** the old flat single-step form is still accepted and
+> treated as a one-step job, so v1 specs keep working:
+> ```json
+> { "image": "alpine:3.20", "user": "", "commands": ["echo hello", "uname -a"] }
+> ```
+
+> **Security note (deferred, not fixed):** jobs run as the image's default user,
+> usually root — matching most CI tools. User namespaces / rootless Docker are
+> future work; see `CLAUDE.md`.
+
+---
+
+## Prerequisites
+
+- **Go** 1.26+ (`go version`).
+- A reachable **Docker daemon** to actually run jobs (the runner talks to it via
+  the standard `DOCKER_HOST` environment; a local Docker Desktop / engine is
+  fine). The runner builds without Docker, but running a job needs a daemon.
+
+---
+
+## Build
+
+```sh
+go build ./...                 # build everything
+go build -o runner ./runner    # just the runner
+go build -o whserver ./WebhookServer
+```
+
+## Run
+
+```sh
+# Run a job spec:
+./runner runner/examples/hello.json
+
+# Demonstrate stop-on-failure + exit-code passthrough:
+./runner runner/examples/failing.json ; echo "runner exit code: $?"
+
+# Multi-step job: a build step writes a file, a later step (different image)
+# reads it back from the shared workspace:
+./runner runner/examples/workspace.json
+```
+
+Expected: `hello.json` prints its output and ends with
+`[runner] PASS: job completed successfully (exit 0)`. `failing.json` runs the
+first command, stops at `exit 7` (the third command never runs), and the runner
+exits `7`. `workspace.json`'s `test` step prints the line the `build` step wrote,
+proving the workspace persists across steps and across images.
+
+### Webhook server (scaffold)
+
+```sh
+./whserver          # listens on :8080, POST /webhook
+```
+
+Currently decodes and logs GitHub/GitLab-style push payloads. Signature
+verification (`X-Hub-Signature-256`) and run enqueueing are next.
+
+---
+
+## Development notes
+
+```sh
+go vet ./...        # static checks
+go build ./...      # must stay green
+```
+
+Dependencies of note: the [Docker Engine SDK for Go](https://pkg.go.dev/github.com/docker/docker/client)
+(`ContainerCreate/Start/Wait/Logs/Remove`, `ImagePull`, `VolumeCreate/List/Remove`)
+and `pkg/stdcopy` for demultiplexing the container's combined stdout/stderr stream.
+
+## Roadmap
+
+See `CLAUDE.md` for the full journal. Next up, roughly in order:
+
+1. ~~Multi-step jobs sharing a workspace volume between steps.~~ ✅ done.
+2. Persistence layer (Postgres) — job / step / run records.
+3. Webhook server: HMAC verification and run enqueueing (mind idempotency).
+4. Frontend (React) — view runs, stream logs.
+5. Kubernetes deployment, then running jobs *as* pods (swap the translation
+   layer only).
