@@ -1,0 +1,8 @@
+{
+  "image": "alpine:3.20",
+  "user": "",
+  "commands": [
+    "echo 'hello from the CI runner'",
+    "uname -a"
+  ]
+}

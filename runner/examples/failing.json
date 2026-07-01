@@ -1,0 +1,9 @@
+{
+  "image": "alpine:3.20",
+  "user": "",
+  "commands": [
+    "echo 'this step runs'",
+    "exit 7",
+    "echo 'this step must NOT run (stop-on-failure)'"
+  ]
+}
