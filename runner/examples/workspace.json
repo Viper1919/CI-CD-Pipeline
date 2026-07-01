@@ -1,0 +1,21 @@
+{
+  "name": "workspace-demo",
+  "steps": [
+    {
+      "name": "build",
+      "image": "alpine:3.20",
+      "commands": [
+        "echo 'artifact produced by the build step' > build.txt",
+        "ls -l build.txt"
+      ]
+    },
+    {
+      "name": "test",
+      "image": "busybox:1.36",
+      "commands": [
+        "echo 'this step runs a different image and shares the workspace:'",
+        "cat build.txt"
+      ]
+    }
+  ]
+}
