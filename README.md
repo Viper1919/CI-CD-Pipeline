@@ -16,15 +16,20 @@ is deployable to a cluster.
 
 ```
 runner/              The job runner (this is the core deliverable)
-  main.go            CLI entry point + Ctrl-C / signal handling
+  main.go            CLI entry point + Ctrl-C / signal handling + store wiring
   spec.go            The job spec schema (our user-facing contract) + loader
   runner.go          The Docker translation layer (spec -> Docker Engine API)
+  record.go          The Recorder interface + no-op (persistence boundary)
   examples/          Sample job specs you can run
     hello.json       Happy path (single step, v1 flat form)
     failing.json     Demonstrates stop-on-failure + non-zero exit code
     workspace.json   Multi-step job sharing a workspace across two images
+store/               Persistence layer (Postgres)
+  store.go           Connection pool, schema apply, run/step recording
+  schema.sql         Run/step tables (embedded and applied on connect)
 WebhookServer/       HTTP webhook receiver (early scaffold)
   server.go
+docker-compose.yml   Local Postgres for development
 CLAUDE.md            Design notes / project journal
 go.mod
 ```
@@ -132,12 +137,62 @@ being silently ignored.
 
 ---
 
+## Persistence (Postgres)
+
+Runs, their steps, and captured step logs can be recorded to Postgres so a run
+can be inspected after it finishes (and, later, streamed to a UI).
+
+Persistence is **opt-in**: set `DATABASE_URL` and the runner records the run;
+leave it unset and the runner behaves exactly as before, no database required.
+This keeps the CLI usable standalone while the webhook server and frontend that
+read these records are still being built.
+
+The `store` package owns the boundary. It speaks only in primitives (ids, names,
+status strings, log text), so it never imports the runner and the runner never
+imports a database driver — the same clean separation that keeps the job spec
+free of Docker. The schema (`store/schema.sql`) is embedded in the binary and
+applied on connect (`CREATE TABLE IF NOT EXISTS`), so there is no separate
+migration step yet.
+
+**Data model:**
+
+| Table   | One row per…      | Key columns                                                        |
+|---------|-------------------|-------------------------------------------------------------------|
+| `runs`  | job execution     | `status`, `exit_code`, `spec` (JSONB), `created/started/finished` |
+| `steps` | step within a run | `run_id`, `idx`, `image`, `status`, `exit_code`, `logs`           |
+
+**Status lifecycle** — runs: `queued → running → passed | failed | cancelled |
+errored`; steps additionally use `skipped` (an earlier step failed). `queued`
+is reserved for the webhook server; the CLI starts a run `running` immediately.
+`exit_code` is stored only for `passed`/`failed`, where it is meaningful, and is
+`NULL` otherwise.
+
+```sh
+# Start Postgres (see docker-compose.yml), then point the runner at it:
+docker compose up -d
+export DATABASE_URL='postgres://cicd:cicd@localhost:5432/cicd?sslmode=disable'
+
+./runner runner/examples/workspace.json      # this run is now recorded
+
+# Inspect what was persisted:
+psql "$DATABASE_URL" -c 'SELECT id, job_name, status, exit_code FROM runs;'
+psql "$DATABASE_URL" -c 'SELECT run_id, idx, name, status, exit_code FROM steps ORDER BY run_id, idx;'
+```
+
+If recording a run/step fails mid-run, the runner logs a warning and keeps
+executing — persistence never breaks a build.
+
+---
+
 ## Prerequisites
 
 - **Go** 1.26+ (`go version`).
 - A reachable **Docker daemon** to actually run jobs (the runner talks to it via
   the standard `DOCKER_HOST` environment; a local Docker Desktop / engine is
   fine). The runner builds without Docker, but running a job needs a daemon.
+- **Postgres** *(optional)* — only to persist runs. Set `DATABASE_URL` to enable
+  it; see [Persistence](#persistence-postgres). `docker compose up -d` brings up
+  a local instance.
 
 ---
 
@@ -196,7 +251,7 @@ and `pkg/stdcopy` for demultiplexing the container's combined stdout/stderr stre
 See `CLAUDE.md` for the full journal. Next up, roughly in order:
 
 1. ~~Multi-step jobs sharing a workspace volume between steps.~~ ✅ done.
-2. Persistence layer (Postgres) — job / step / run records.
+2. ~~Persistence layer (Postgres) — job / step / run records.~~ ✅ done.
 3. Webhook server: HMAC verification and run enqueueing (mind idempotency).
 4. Frontend (React) — view runs, stream logs.
 5. Kubernetes deployment, then running jobs *as* pods (swap the translation
