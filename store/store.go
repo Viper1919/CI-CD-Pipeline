@@ -13,8 +13,10 @@ package store
 import (
 	"context"
 	_ "embed"
+	"errors"
 	"fmt"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -84,6 +86,41 @@ func Open(ctx context.Context, connString string) (*Store, error) {
 // Close releases the connection pool.
 func (s *Store) Close() {
 	s.pool.Close()
+}
+
+// EnqueueRun records a run requested by a webhook, in the "queued" state, and
+// returns its id. The spec is left NULL — a worker resolves it from the repo at
+// the given commit when it later picks the run up.
+//
+// deliveryID is the provider's unique id for this delivery; it makes the enqueue
+// idempotent. Because webhook delivery is at-least-once, the same push can
+// arrive twice — the second insert hits the unique delivery_id index and is
+// dropped, so created is false and the existing run's id is returned unchanged.
+func (s *Store) EnqueueRun(ctx context.Context, source, repo, ref, commitSHA, deliveryID string) (runID int64, created bool, err error) {
+	// INSERT ... ON CONFLICT DO NOTHING returns no row on a duplicate delivery.
+	// The WHERE mirrors the partial unique index so Postgres can infer it.
+	err = s.pool.QueryRow(ctx,
+		`INSERT INTO runs (status, source, repo, ref, commit_sha, delivery_id)
+		 VALUES ($1, $2, $3, $4, $5, $6)
+		 ON CONFLICT (delivery_id) WHERE delivery_id IS NOT NULL DO NOTHING
+		 RETURNING id`,
+		StatusQueued, source, repo, ref, commitSHA, deliveryID,
+	).Scan(&runID)
+
+	switch {
+	case err == nil:
+		return runID, true, nil
+	case errors.Is(err, pgx.ErrNoRows):
+		// Duplicate delivery: fetch the id of the run we enqueued the first time.
+		if qerr := s.pool.QueryRow(ctx,
+			`SELECT id FROM runs WHERE delivery_id = $1`, deliveryID,
+		).Scan(&runID); qerr != nil {
+			return 0, false, fmt.Errorf("looking up duplicate delivery %q: %w", deliveryID, qerr)
+		}
+		return runID, false, nil
+	default:
+		return 0, false, fmt.Errorf("enqueuing run: %w", err)
+	}
 }
 
 // RunStarted inserts a new run in the "running" state and returns its id. spec

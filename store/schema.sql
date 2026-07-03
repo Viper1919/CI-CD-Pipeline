@@ -52,3 +52,23 @@ CREATE TABLE IF NOT EXISTS steps (
 
 -- Steps are almost always queried by their run, so index that foreign key.
 CREATE INDEX IF NOT EXISTS steps_run_id_idx ON steps (run_id);
+
+-- Webhook-sourced runs. A push event carries a repo + commit, not a job spec —
+-- the spec normally lives in the repo, which the pipeline cannot check out yet.
+-- So a run enqueued from a webhook records where it came from and leaves the
+-- spec NULL; a worker resolves and fills the spec when it executes the run.
+-- These ALTERs are additive and safe to re-run (ADD COLUMN IF NOT EXISTS, and
+-- DROP NOT NULL is a no-op once already dropped).
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS source      TEXT NOT NULL DEFAULT '';  -- e.g. "github"
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS repo        TEXT NOT NULL DEFAULT '';
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS ref         TEXT NOT NULL DEFAULT '';  -- e.g. "refs/heads/main"
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS commit_sha  TEXT NOT NULL DEFAULT '';
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS delivery_id TEXT;                       -- provider's delivery id
+ALTER TABLE runs ALTER COLUMN spec DROP NOT NULL;
+
+-- Idempotency for at-least-once webhook delivery: the same push can be delivered
+-- more than once, so dedupe on the provider's unique delivery id. Partial index
+-- (delivery_id IS NOT NULL) so CLI runs, which have no delivery id, never
+-- collide with each other on NULL.
+CREATE UNIQUE INDEX IF NOT EXISTS runs_delivery_id_key
+    ON runs (delivery_id) WHERE delivery_id IS NOT NULL;

@@ -27,8 +27,10 @@ runner/              The job runner (this is the core deliverable)
 store/               Persistence layer (Postgres)
   store.go           Connection pool, schema apply, run/step recording
   schema.sql         Run/step tables (embedded and applied on connect)
-WebhookServer/       HTTP webhook receiver (early scaffold)
-  server.go
+WebhookServer/       HTTP webhook receiver (GitHub push -> queued run)
+  main.go            Config, store wiring, graceful shutdown
+  webhook.go         The /webhook handler + payload parsing
+  signature.go       HMAC-SHA256 signature verification
 docker-compose.yml   Local Postgres for development
 CLAUDE.md            Design notes / project journal
 go.mod
@@ -224,14 +226,59 @@ first command, stops at `exit 7` (the third command never runs), and the runner
 exits `7`. `workspace.json`'s `test` step prints the line the `build` step wrote,
 proving the workspace persists across steps and across images.
 
-### Webhook server (scaffold)
+### Webhook server
+
+Receives GitHub **push** events, verifies their HMAC signature, and enqueues a
+`queued` run in Postgres for a worker to pick up later.
 
 ```sh
-./whserver          # listens on :8080, POST /webhook
+go build -o whserver ./WebhookServer
+
+export DATABASE_URL='postgres://cicd:cicd@localhost:5432/cicd?sslmode=disable'
+export WEBHOOK_SECRET='choose-a-long-random-string'   # must match the GitHub webhook secret
+./whserver                                            # listens on :8080, POST /webhook
 ```
 
-Currently decodes and logs GitHub/GitLab-style push payloads. Signature
-verification (`X-Hub-Signature-256`) and run enqueueing are next.
+Configuration (all via environment): `DATABASE_URL` and `WEBHOOK_SECRET` are
+**required** (fail-closed — no unauthenticated webhooks, nowhere to enqueue
+without a DB); `LISTEN_ADDR` defaults to `:8080`.
+
+**What it does with a request:**
+
+1. **Verify the signature.** GitHub signs each delivery with
+   `HMAC-SHA256(secret, body)` in the `X-Hub-Signature-256` header; the server
+   recomputes it over the raw body and compares in constant time. A bad or
+   missing signature is `401` — this is what stops anyone who knows the URL from
+   triggering runs.
+2. **Route by event type** (`X-GitHub-Event`): `ping` (sent when the webhook is
+   created) is acknowledged, other events are ignored, only `push` enqueues.
+3. **Enqueue idempotently.** Webhook delivery is *at-least-once*, so the same
+   push can arrive twice. The delivery's unique id (`X-GitHub-Delivery`) is
+   stored with a unique index; a repeat delivery is recognised and returns the
+   existing run instead of creating a duplicate (`200` vs `202`).
+
+A queued run records its **source** (repo, ref, commit SHA) but no job spec — a
+push carries a commit, not a pipeline definition. Resolving the spec (checking
+out the repo at that commit and reading its pipeline config) and actually
+running it is the **worker**, the next piece to build.
+
+**Test it locally** without GitHub, by signing a request the same way GitHub
+would:
+
+```sh
+BODY='{"ref":"refs/heads/main","after":"abc123","repository":{"full_name":"acme/app"}}'
+SIG="sha256=$(printf '%s' "$BODY" | openssl dgst -sha256 -hmac "$WEBHOOK_SECRET" | sed 's/^.* //')"
+
+curl -sS -X POST http://localhost:8080/webhook \
+  -H "X-GitHub-Event: push" \
+  -H "X-GitHub-Delivery: $(uuidgen)" \
+  -H "X-Hub-Signature-256: $SIG" \
+  -H "Content-Type: application/json" \
+  -d "$BODY"
+
+psql "$DATABASE_URL" -c \
+  'SELECT id, status, source, repo, ref, commit_sha FROM runs WHERE source = $$github$$;'
+```
 
 ---
 
@@ -252,7 +299,9 @@ See `CLAUDE.md` for the full journal. Next up, roughly in order:
 
 1. ~~Multi-step jobs sharing a workspace volume between steps.~~ ✅ done.
 2. ~~Persistence layer (Postgres) — job / step / run records.~~ ✅ done.
-3. Webhook server: HMAC verification and run enqueueing (mind idempotency).
-4. Frontend (React) — view runs, stream logs.
-5. Kubernetes deployment, then running jobs *as* pods (swap the translation
+3. ~~Webhook server: HMAC verification + idempotent run enqueueing.~~ ✅ done.
+4. Worker: claim `queued` runs, resolve the job spec from the repo at the pushed
+   commit, execute via the runner, record results.
+5. Frontend (React) — view runs, stream logs.
+6. Kubernetes deployment, then running jobs *as* pods (swap the translation
    layer only).
