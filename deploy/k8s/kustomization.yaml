@@ -1,0 +1,12 @@
+# kubectl apply -k deploy/k8s  (after copying secrets.example.yaml to
+# secrets.yaml and filling it in — see deploy/README.md)
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: cicd
+resources:
+  - namespace.yaml
+  - secrets.yaml
+  - postgres.yaml
+  - whserver.yaml
+  - apiserver.yaml
+  - worker.yaml

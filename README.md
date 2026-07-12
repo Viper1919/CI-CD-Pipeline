@@ -34,6 +34,7 @@ APIServer/           Read API: recorded runs/steps/logs as JSON (for the UI)
   main.go            Config, store wiring, static file serving, shutdown
   api.go             GET /api/runs and GET /api/runs/{id} handlers
 web/                 React frontend (Vite): run list + run detail with logs
+deploy/              Kubernetes deployment: multi-target Dockerfile + manifests
 store/               Persistence layer (Postgres)
   store.go           Connection pool, schema apply, run/step recording, claiming
   schema.sql         Run/step tables (embedded and applied on connect)
@@ -378,6 +379,17 @@ server at the result and it serves both from one origin (so no CORS involved):
 STATIC_DIR=web/dist ./apiserver
 ```
 
+### Deploying to Kubernetes
+
+`deploy/` holds a multi-target `Dockerfile` (whserver / worker / apiserver —
+the apiserver image bakes the built frontend in) and `kubectl apply -k`-able
+manifests: Postgres as a StatefulSet, one Deployment per service, secrets from
+a gitignored copy of `secrets.example.yaml`. The worker pod carries a
+`docker:dind` sidecar as its private Docker daemon (privileged — a documented
+tradeoff that the future "run jobs as pods" backend swap eliminates). Workers
+scale with `kubectl scale` thanks to `FOR UPDATE SKIP LOCKED` claiming. See
+[`deploy/README.md`](deploy/README.md) for the walkthrough.
+
 ---
 
 ## Development notes
@@ -403,5 +415,6 @@ See `CLAUDE.md` for the full journal. Next up, roughly in order:
 5. ~~Check the repository source out into the workspace at the pushed commit, so
    steps operate on real code.~~ ✅ done (implicit checkout step).
 6. ~~Read API + frontend (React) — view runs and their step logs.~~ ✅ done.
-7. Kubernetes deployment, then running jobs *as* pods (swap the translation
-   layer only).
+7. ~~Kubernetes deployment (images + manifests, worker with dind sidecar).~~ ✅ done.
+8. Run jobs *as* Kubernetes pods instead of Docker containers — swap the
+   engine's translation layer, delete the dind sidecar, keep the job spec.

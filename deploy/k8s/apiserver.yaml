@@ -1,0 +1,42 @@
+# The read API + frontend, one container: the image bakes the built web/dist
+# in and the binary serves it from the same origin as /api (STATIC_DIR is set
+# in the Dockerfile). Reach it with a port-forward or put an Ingress in front.
+apiVersion: v1
+kind: Service
+metadata:
+  name: apiserver
+  namespace: cicd
+spec:
+  selector:
+    app: apiserver
+  ports:
+    - port: 8081
+      targetPort: 8081
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: apiserver
+  namespace: cicd
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: apiserver
+  template:
+    metadata:
+      labels:
+        app: apiserver
+    spec:
+      containers:
+        - name: apiserver
+          image: cicd/apiserver:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8081
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: cicd-secrets
+                  key: database-url
