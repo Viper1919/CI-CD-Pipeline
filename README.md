@@ -30,6 +30,10 @@ worker/              Executes queued runs (the webhook server's other half)
   worker.go          Claim -> resolve spec -> execute -> record (orchestration)
   checkout.go        The implicit checkout step (repo tree -> /workspace)
   resolver.go        Fetches the pipeline spec from the repo at the commit
+APIServer/           Read API: recorded runs/steps/logs as JSON (for the UI)
+  main.go            Config, store wiring, static file serving, shutdown
+  api.go             GET /api/runs and GET /api/runs/{id} handlers
+web/                 React frontend (Vite): run list + run detail with logs
 store/               Persistence layer (Postgres)
   store.go           Connection pool, schema apply, run/step recording, claiming
   schema.sql         Run/step tables (embedded and applied on connect)
@@ -339,6 +343,41 @@ worker.
 
 > **Deferred:** GitLab, whose webhook + fetch schemes differ from GitHub's.
 
+### Read API + frontend
+
+The API server is the pipeline's read side: it serves recorded runs, steps, and
+logs out of Postgres as JSON, and the React frontend renders them.
+
+```sh
+go build -o apiserver ./APIServer
+export DATABASE_URL='postgres://cicd:cicd@localhost:5432/cicd?sslmode=disable'
+./apiserver                      # GET /api/runs, GET /api/runs/{id} on :8081
+```
+
+Two endpoints, both read-only: `GET /api/runs` (newest first, `?limit=` capped
+at 200) and `GET /api/runs/{id}` (the run, its stored spec, and its steps with
+logs — including the implicit checkout step). Databases errors stay in the
+operator's logs; the browser gets a generic 500.
+
+The frontend (`web/`) is a Vite + React app: a run list and a run detail page
+with per-step status, durations, and logs. It **polls every 2s** — runs and
+logs land in Postgres as jobs execute, so polling approximates live updates;
+replacing it with real streaming (SSE/WebSocket) is deferred until the engine
+itself streams logs.
+
+```sh
+cd web
+npm install
+npm run dev        # Vite dev server on :5173, proxying /api -> :8081
+```
+
+For production there is no second server: `npm run build`, then point the API
+server at the result and it serves both from one origin (so no CORS involved):
+
+```sh
+STATIC_DIR=web/dist ./apiserver
+```
+
 ---
 
 ## Development notes
@@ -363,6 +402,6 @@ See `CLAUDE.md` for the full journal. Next up, roughly in order:
    commit, execute via the engine, record results.~~ ✅ done.
 5. ~~Check the repository source out into the workspace at the pushed commit, so
    steps operate on real code.~~ ✅ done (implicit checkout step).
-6. Frontend (React) — view runs, stream logs.
+6. ~~Read API + frontend (React) — view runs and their step logs.~~ ✅ done.
 7. Kubernetes deployment, then running jobs *as* pods (swap the translation
    layer only).

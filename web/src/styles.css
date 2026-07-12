@@ -1,0 +1,92 @@
+/* Dark, terminal-adjacent look — this is a CI tool, logs are the main content. */
+
+:root {
+  --bg: #0d1117;
+  --surface: #161b22;
+  --border: #30363d;
+  --text: #e6edf3;
+  --muted: #8b949e;
+  --accent: #58a6ff;
+
+  --passed: #3fb950;
+  --failed: #f85149;
+  --running: #58a6ff;
+  --queued: #8b949e;
+  --skipped: #6e7681;
+  --cancelled: #d29922;
+  --errored: #bc8cff;
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font: 15px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+}
+
+.app { max-width: 960px; margin: 0 auto; padding: 0 1rem 4rem; }
+
+.topbar { padding: 1rem 0; border-bottom: 1px solid var(--border); margin-bottom: 1.5rem; }
+.brand { color: var(--text); font-weight: 700; text-decoration: none; }
+
+h1 { font-size: 1.4rem; }
+a { color: var(--accent); text-decoration: none; }
+a:hover { text-decoration: underline; }
+
+.mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.9em; }
+.muted { color: var(--muted); }
+.warn { color: var(--cancelled); }
+.job-name { font-weight: 400; color: var(--muted); }
+
+/* --- run list ------------------------------------------------------------ */
+
+table.runs { width: 100%; border-collapse: collapse; }
+.runs th {
+  text-align: left; font-weight: 600; color: var(--muted);
+  font-size: 0.85rem; padding: 0.4rem 0.6rem; border-bottom: 1px solid var(--border);
+}
+.runs td { padding: 0.55rem 0.6rem; border-bottom: 1px solid var(--border); }
+.runs tbody tr { cursor: pointer; }
+.runs tbody tr:hover { background: var(--surface); }
+
+/* --- status badges -------------------------------------------------------- */
+
+.badge {
+  display: inline-block; padding: 0.1rem 0.55rem; border-radius: 999px;
+  font-size: 0.78rem; font-weight: 600; text-transform: capitalize;
+  border: 1px solid currentColor;
+}
+.badge-passed    { color: var(--passed); }
+.badge-failed    { color: var(--failed); }
+.badge-running   { color: var(--running); animation: pulse 1.5s ease-in-out infinite; }
+.badge-queued    { color: var(--queued); }
+.badge-skipped   { color: var(--skipped); }
+.badge-cancelled { color: var(--cancelled); }
+.badge-errored   { color: var(--errored); }
+
+@keyframes pulse { 50% { opacity: 0.45; } }
+
+/* --- run detail / steps ---------------------------------------------------- */
+
+.step {
+  border: 1px solid var(--border); border-radius: 8px;
+  margin: 1rem 0; overflow: hidden; background: var(--surface);
+}
+.step-header {
+  display: flex; align-items: center; gap: 0.75rem;
+  padding: 0.6rem 0.9rem; border-bottom: 1px solid var(--border);
+}
+.step-name { font-weight: 600; }
+.step-meta { margin-left: auto; font-size: 0.85rem; }
+
+.logs {
+  margin: 0; padding: 0.9rem; overflow-x: auto;
+  background: var(--bg);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.85rem; line-height: 1.45;
+  white-space: pre-wrap; word-break: break-word;
+  max-height: 60vh; overflow-y: auto;
+}
+.no-logs { padding: 0.6rem 0.9rem; margin: 0; }
