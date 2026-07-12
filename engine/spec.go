@@ -1,4 +1,4 @@
-package main
+package engine
 
 import (
 	"bytes"
@@ -121,21 +121,30 @@ func strictUnmarshal(data []byte, v any) error {
 	return dec.Decode(v)
 }
 
-// LoadJobSpec reads and parses a JobSpec from a JSON file on disk. The strict,
-// form-detecting decode lives in JobSpec.UnmarshalJSON; this just handles I/O
-// and validation.
+// LoadJobSpec reads and parses a JobSpec from a JSON file on disk (the CLI's
+// input). It is thin I/O over ParseJobSpec, which owns the actual decode.
 func LoadJobSpec(path string) (*JobSpec, error) {
-	f, err := os.Open(path)
+	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("opening job spec %q: %w", path, err)
 	}
-	defer f.Close()
-
-	var spec JobSpec
-	if err := json.NewDecoder(f).Decode(&spec); err != nil {
-		return nil, fmt.Errorf("parsing job spec %q: %w", path, err)
+	spec, err := ParseJobSpec(data)
+	if err != nil {
+		return nil, fmt.Errorf("job spec %q: %w", path, err)
 	}
+	return spec, nil
+}
 
+// ParseJobSpec parses and validates a JobSpec from raw JSON bytes. It is the
+// in-memory counterpart to LoadJobSpec, for callers that already hold the spec
+// as bytes — chiefly the worker, which resolves a spec from a repository over
+// the network rather than from a file. The strict, form-detecting decode lives
+// in JobSpec.UnmarshalJSON; this handles decode framing and validation.
+func ParseJobSpec(data []byte) (*JobSpec, error) {
+	var spec JobSpec
+	if err := json.Unmarshal(data, &spec); err != nil {
+		return nil, fmt.Errorf("parsing job spec: %w", err)
+	}
 	if err := spec.validate(); err != nil {
 		return nil, err
 	}

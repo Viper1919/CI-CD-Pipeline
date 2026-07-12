@@ -15,17 +15,22 @@ is deployable to a cluster.
 ## Repository layout
 
 ```
-runner/              The job runner (this is the core deliverable)
-  main.go            CLI entry point + Ctrl-C / signal handling + store wiring
-  spec.go            The job spec schema (our user-facing contract) + loader
+engine/              The job runner engine (the core deliverable; importable)
+  spec.go            The job spec schema (our user-facing contract) + parser
   runner.go          The Docker translation layer (spec -> Docker Engine API)
   record.go          The Recorder interface + no-op (persistence boundary)
+runner/              CLI over the engine (run a spec from a file)
+  main.go            Entry point + Ctrl-C / signal handling + store wiring
   examples/          Sample job specs you can run
     hello.json       Happy path (single step, v1 flat form)
     failing.json     Demonstrates stop-on-failure + non-zero exit code
     workspace.json   Multi-step job sharing a workspace across two images
+worker/              Executes queued runs (the webhook server's other half)
+  main.go            Config, store/engine wiring, the claim loop
+  worker.go          Claim -> resolve spec -> execute -> record (orchestration)
+  resolver.go        Fetches the pipeline spec from the repo at the commit
 store/               Persistence layer (Postgres)
-  store.go           Connection pool, schema apply, run/step recording
+  store.go           Connection pool, schema apply, run/step recording, claiming
   schema.sql         Run/step tables (embedded and applied on connect)
 WebhookServer/       HTTP webhook receiver (GitHub push -> queued run)
   main.go            Config, store wiring, graceful shutdown
@@ -202,8 +207,9 @@ executing — persistence never breaks a build.
 
 ```sh
 go build ./...                 # build everything
-go build -o runner ./runner    # just the runner
+go build -o runner ./runner    # the CLI runner
 go build -o whserver ./WebhookServer
+go build -o worker ./worker
 ```
 
 ## Run
@@ -258,9 +264,8 @@ without a DB); `LISTEN_ADDR` defaults to `:8080`.
    existing run instead of creating a duplicate (`200` vs `202`).
 
 A queued run records its **source** (repo, ref, commit SHA) but no job spec — a
-push carries a commit, not a pipeline definition. Resolving the spec (checking
-out the repo at that commit and reading its pipeline config) and actually
-running it is the **worker**, the next piece to build.
+push carries a commit, not a pipeline definition. Resolving the spec at that
+commit and actually running it is the **worker** (below).
 
 **Test it locally** without GitHub, by signing a request the same way GitHub
 would:
@@ -279,6 +284,48 @@ curl -sS -X POST http://localhost:8080/webhook \
 psql "$DATABASE_URL" -c \
   'SELECT id, status, source, repo, ref, commit_sha FROM runs WHERE source = $$github$$;'
 ```
+
+### Worker
+
+The other half of the webhook server: it turns `queued` runs into executed ones.
+The webhook knows only *where* a run came from (repo + commit); the worker fills
+in the rest.
+
+```sh
+go build -o worker ./worker
+
+export DATABASE_URL='postgres://cicd:cicd@localhost:5432/cicd?sslmode=disable'
+export GITHUB_TOKEN='ghp_...'     # optional — only needed for private repos
+./worker                          # polls for queued runs and executes them
+```
+
+Configuration (all via environment): `DATABASE_URL` is **required**;
+`GITHUB_TOKEN` is optional (needed only to read a spec from a private repo);
+`POLL_INTERVAL` defaults to `2s` (how long to wait after finding an empty queue).
+
+**What it does, per run:**
+
+1. **Claim** one queued run atomically with `SELECT … FOR UPDATE SKIP LOCKED`,
+   flipping it to `running` in the same statement. This is what lets several
+   workers run at once against one database: each claims a distinct run, with no
+   external queue and no double-execution — scaling out is just running more
+   copies.
+2. **Resolve the spec.** It fetches `.cicd.json` from the repo *at the claimed
+   commit* (via GitHub's contents API, pinned to the SHA so the spec matches the
+   code that triggered the run) and attaches it to the run — filling the `spec`
+   the webhook left `NULL`.
+3. **Execute** the spec through the same engine the CLI uses, recording steps and
+   the terminal status against the claimed run.
+
+A run that can't be resolved (no `.cicd.json`, bad JSON, unreachable repo) is
+marked `errored` rather than left stuck in `running`; one bad run never stops the
+worker.
+
+> **Deferred:** the engine runs steps against an **empty** shared workspace — the
+> worker does not yet check the repository *source* out into `/workspace`. So for
+> now a spec's steps must fetch what they need themselves; an implicit checkout
+> that populates the workspace at the commit is the natural next step. (Also
+> deferred: GitLab, whose webhook + fetch schemes differ from GitHub's.)
 
 ---
 
@@ -300,8 +347,10 @@ See `CLAUDE.md` for the full journal. Next up, roughly in order:
 1. ~~Multi-step jobs sharing a workspace volume between steps.~~ ✅ done.
 2. ~~Persistence layer (Postgres) — job / step / run records.~~ ✅ done.
 3. ~~Webhook server: HMAC verification + idempotent run enqueueing.~~ ✅ done.
-4. Worker: claim `queued` runs, resolve the job spec from the repo at the pushed
-   commit, execute via the runner, record results.
-5. Frontend (React) — view runs, stream logs.
-6. Kubernetes deployment, then running jobs *as* pods (swap the translation
+4. ~~Worker: claim `queued` runs, resolve the job spec from the repo at the pushed
+   commit, execute via the engine, record results.~~ ✅ done.
+5. Check the repository source out into the workspace at the pushed commit, so
+   steps operate on real code (the worker resolves the spec but not yet the tree).
+6. Frontend (React) — view runs, stream logs.
+7. Kubernetes deployment, then running jobs *as* pods (swap the translation
    layer only).

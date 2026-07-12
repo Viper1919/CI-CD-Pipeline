@@ -1,9 +1,8 @@
-package main
+package engine
 
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -86,21 +85,19 @@ func (r *Runner) Close() error {
 // step to exit non-zero aborts the remaining steps. That code is returned so the
 // process exit code reflects the failing step.
 //
+// The run must already exist and be marked running (the CLI's caller inserts it;
+// the worker claims a queued one) — Run records the run's *outcome* and its
+// steps, never creates the run. runID identifies that row; pass 0 when there is
+// no database (the recorder is then a no-op and the id is never read back).
+//
 // The passed ctx is the *cancellation* context (wired to Ctrl-C in main). When
 // it is cancelled we still need to talk to the daemon to remove containers and
 // the volume — so teardown deliberately runs on a fresh context, see cleanup()
 // and removeWorkspace().
-func (r *Runner) Run(ctx context.Context, spec *JobSpec) (exitCode int, err error) {
-	// Record the run before anything else. rec is a local copy so that if
-	// persistence fails we can quietly downgrade to a no-op for the rest of this
-	// run without mutating the shared Runner. specJSON is the canonical v2 form.
+func (r *Runner) Run(ctx context.Context, runID int64, spec *JobSpec) (exitCode int, err error) {
+	// rec is a local copy so that if a step record fails we can quietly downgrade
+	// to a no-op for the rest of this run without mutating the shared Runner.
 	rec := r.rec
-	specJSON, _ := json.Marshal(spec) // JobSpec has no custom marshaller; can't fail
-	runID, rerr := rec.RunStarted(ctx, spec.Name, specJSON)
-	if rerr != nil {
-		fmt.Fprintf(os.Stderr, "[runner] warning: could not record run start: %v\n", rerr)
-		rec = nopRecorder{}
-	}
 	// Finalise the run record on every exit path. Runs on a fresh context because
 	// ctx may already be cancelled (Ctrl-C), same reasoning as teardown. The
 	// named returns (exitCode, err) are read here to derive the terminal status.

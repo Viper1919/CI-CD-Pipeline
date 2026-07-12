@@ -123,6 +123,69 @@ func (s *Store) EnqueueRun(ctx context.Context, source, repo, ref, commitSHA, de
 	}
 }
 
+// ErrNoQueuedRuns signals that ClaimRun found nothing to do. It is an expected,
+// non-error condition — the worker polls an empty queue constantly — so it is a
+// sentinel to branch on rather than something to log.
+var ErrNoQueuedRuns = errors.New("no queued runs")
+
+// ClaimedRun is a run the worker has taken ownership of: enough to resolve the
+// job spec from the source repository at the pushed commit.
+type ClaimedRun struct {
+	ID        int64
+	Source    string // e.g. "github"
+	Repo      string // "owner/repo"
+	Ref       string // "refs/heads/main"
+	CommitSHA string
+}
+
+// ClaimRun atomically hands one queued run to a single worker and marks it
+// running. It returns ErrNoQueuedRuns when the queue is empty.
+//
+// FOR UPDATE SKIP LOCKED is the crux: it locks the selected row and makes
+// concurrent claimers skip any row already locked, so N workers polling at once
+// each get a distinct run with no double-execution and no external queue. The
+// UPDATE ... WHERE id = (subquery) flips the claimed row to running in the same
+// statement, so the claim and the state change are one atomic step.
+func (s *Store) ClaimRun(ctx context.Context) (*ClaimedRun, error) {
+	var r ClaimedRun
+	err := s.pool.QueryRow(ctx,
+		`UPDATE runs
+		    SET status = $2, started_at = now()
+		  WHERE id = (
+		      SELECT id FROM runs
+		       WHERE status = $1
+		       ORDER BY id
+		       FOR UPDATE SKIP LOCKED
+		       LIMIT 1
+		  )
+		  RETURNING id, source, repo, ref, commit_sha`,
+		StatusQueued, StatusRunning,
+	).Scan(&r.ID, &r.Source, &r.Repo, &r.Ref, &r.CommitSHA)
+	switch {
+	case err == nil:
+		return &r, nil
+	case errors.Is(err, pgx.ErrNoRows):
+		return nil, ErrNoQueuedRuns
+	default:
+		return nil, fmt.Errorf("claiming run: %w", err)
+	}
+}
+
+// SetRunSpec attaches the job spec the worker resolved from the repo to a run
+// that was enqueued (by a webhook) with a NULL spec. It is the step that fills
+// the gap the webhook left open: a push carries a commit, not a spec, so the
+// spec is only known once a worker fetches it at that commit.
+func (s *Store) SetRunSpec(ctx context.Context, runID int64, jobName string, spec []byte) error {
+	_, err := s.pool.Exec(ctx,
+		`UPDATE runs SET job_name = $2, spec = $3 WHERE id = $1`,
+		runID, jobName, spec,
+	)
+	if err != nil {
+		return fmt.Errorf("attaching run spec: %w", err)
+	}
+	return nil
+}
+
 // RunStarted inserts a new run in the "running" state and returns its id. spec
 // is the job spec as JSON, stored verbatim for reproducibility.
 func (s *Store) RunStarted(ctx context.Context, jobName string, spec []byte) (int64, error) {
