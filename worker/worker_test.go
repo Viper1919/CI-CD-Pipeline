@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"testing"
@@ -123,8 +124,18 @@ func TestProcessOne_HappyPath(t *testing.T) {
 	if st.setSpecName != "build" || len(st.setSpec) == 0 {
 		t.Errorf("spec not attached: name=%q bytes=%d", st.setSpecName, len(st.setSpec))
 	}
-	if !runner.called || runner.gotRunID != 7 || runner.gotSpec != spec {
-		t.Errorf("runner invoked wrong: called=%v runID=%d", runner.called, runner.gotRunID)
+	// The persisted spec is the user's; the checkout expansion must not be in it.
+	if bytes.Contains(st.setSpec, []byte("checkout")) {
+		t.Errorf("implicit checkout leaked into the persisted spec: %s", st.setSpec)
+	}
+	if !runner.called || runner.gotRunID != 7 {
+		t.Fatalf("runner invoked wrong: called=%v runID=%d", runner.called, runner.gotRunID)
+	}
+	// The runner executes the expanded spec: implicit checkout first, then the
+	// user's steps unchanged.
+	if len(runner.gotSpec.Steps) != 2 || runner.gotSpec.Steps[0].Name != "checkout" ||
+		runner.gotSpec.Steps[1].Image != spec.Steps[0].Image {
+		t.Errorf("runner did not get checkout-expanded spec: %+v", runner.gotSpec.Steps)
 	}
 	// The runner owns the terminal status on the execute path; the worker must
 	// not also finalise the run.

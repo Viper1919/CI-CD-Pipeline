@@ -42,6 +42,10 @@ type worker struct {
 	store    runStore
 	runner   jobRunner
 	resolver SpecResolver
+
+	// githubToken authenticates the implicit checkout step for private repos
+	// (see checkout.go). Empty is fine for public ones.
+	githubToken string
 }
 
 // processOne claims and executes a single queued run. It reports whether a run
@@ -80,7 +84,11 @@ func (w *worker) execute(ctx context.Context, run *store.ClaimedRun) {
 		return
 	}
 
-	if _, err := w.runner.Run(ctx, run.ID, spec); err != nil {
+	// Execute an expanded spec: an implicit checkout step first, so the job's
+	// own steps run against the repository tree at the pushed commit rather
+	// than an empty workspace. The expansion happens after SetRunSpec — the
+	// persisted spec stays exactly what the user authored.
+	if _, err := w.runner.Run(ctx, run.ID, withCheckout(spec, run, w.githubToken)); err != nil {
 		// The runner already recorded the run as errored/cancelled through its
 		// deferred finaliser; a returned error is a transport/lifecycle failure,
 		// not the job failing its own commands. Nothing to finalise here.

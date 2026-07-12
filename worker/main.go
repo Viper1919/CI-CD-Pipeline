@@ -11,10 +11,10 @@
 //	GITHUB_TOKEN    token for fetching specs from private repos (optional)
 //	POLL_INTERVAL   how long to wait after finding an empty queue (default "2s")
 //
-// Note (deferred): the engine runs each step against an empty shared workspace —
-// the worker does not yet check the repository source out into it. So today a
-// spec's steps must fetch what they need themselves; an implicit "checkout" that
-// populates /workspace at the commit is the natural next step.
+// Before a run's own steps execute, the worker prepends an implicit "checkout"
+// step (see checkout.go) that populates the shared /workspace with the
+// repository tree at the pushed commit — so steps operate on real source, not
+// an empty volume.
 package main
 
 import (
@@ -54,10 +54,15 @@ func main() {
 	}
 	defer runner.Close()
 
+	// One token serves both GitHub touchpoints: the resolver's spec fetch (API)
+	// and the checkout step's git fetch (HTTPS).
+	githubToken := os.Getenv("GITHUB_TOKEN")
+
 	w := &worker{
-		store:    st,
-		runner:   runner,
-		resolver: newGitHubResolver(os.Getenv("GITHUB_TOKEN")),
+		store:       st,
+		runner:      runner,
+		resolver:    newGitHubResolver(githubToken),
+		githubToken: githubToken,
 	}
 
 	log.Printf("worker: polling for queued runs (interval %s)", pollInterval)

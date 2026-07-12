@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"sort"
 	"strings"
 	"time"
 
@@ -310,9 +311,16 @@ func (r *Runner) ensureImage(ctx context.Context, ref string) error {
 // working directory, so commands operate on the shared tree by default.
 func (r *Runner) createContainer(ctx context.Context, step Step, volName string) (string, error) {
 	cfg := &container.Config{
-		Image:      step.Image,
-		User:       step.User, // empty => image default user
-		Cmd:        buildCmd(step.Commands),
+		Image: step.Image,
+		User:  step.User, // empty => image default user
+		// The runner owns the step's process: the entrypoint is forced to `sh -c`
+		// and the image's own ENTRYPOINT is ignored (the CI norm — an image like
+		// alpine/git, whose entrypoint is `git`, would otherwise hijack the
+		// command into `git sh -c ...`). Images are step *environments* here, not
+		// applications.
+		Entrypoint: []string{"sh", "-c"},
+		Cmd:        []string{buildScript(step.Commands)},
+		Env:        buildEnv(step.Env),
 		WorkingDir: workspacePath,
 		Labels: map[string]string{
 			labelKey: labelValue,
@@ -339,16 +347,30 @@ func (r *Runner) createContainer(ctx context.Context, step Step, volName string)
 	return resp.ID, nil
 }
 
-// buildCmd translates the user's list of shell command lines into Docker's Cmd.
+// buildScript translates the user's list of shell command lines into the single
+// script handed to `sh -c` (see the Entrypoint note in createContainer).
 //
 // Design decision (stop-on-failure semantics): the commands are joined with
-// newlines and prefixed with `set -e`, then run under a single `sh -c`. This
-// means the step halts at the first command that fails — the standard CI
-// expectation — rather than plowing on and reporting success. Requires `sh` in
-// the image.
-func buildCmd(commands []string) []string {
-	script := "set -e\n" + strings.Join(commands, "\n")
-	return []string{"sh", "-c", script}
+// newlines and prefixed with `set -e`. This means the step halts at the first
+// command that fails — the standard CI expectation — rather than plowing on and
+// reporting success. Requires `sh` in the image.
+func buildScript(commands []string) string {
+	return "set -e\n" + strings.Join(commands, "\n")
+}
+
+// buildEnv translates a step's env map into Docker's NAME=value list, sorted so
+// the container definition is deterministic for a given spec. nil in, nil out —
+// an image's own environment is inherited either way; these are additions.
+func buildEnv(env map[string]string) []string {
+	if len(env) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(env))
+	for name, value := range env {
+		out = append(out, name+"="+value)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // streamLogs follows the container's stdout/stderr and copies them to this

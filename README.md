@@ -28,6 +28,7 @@ runner/              CLI over the engine (run a spec from a file)
 worker/              Executes queued runs (the webhook server's other half)
   main.go            Config, store/engine wiring, the claim loop
   worker.go          Claim -> resolve spec -> execute -> record (orchestration)
+  checkout.go        The implicit checkout step (repo tree -> /workspace)
   resolver.go        Fetches the pipeline spec from the repo at the commit
 store/               Persistence layer (Postgres)
   store.go           Connection pool, schema apply, run/step recording, claiming
@@ -74,12 +75,16 @@ boundary clean (`spec.go` knows nothing about Docker; `runner.go` does all the
 translating) is what will later let us swap the Docker backend for Kubernetes
 pods by rewriting only `runner.go`.
 
-Three concrete translation decisions worth knowing:
+Four concrete translation decisions worth knowing:
 
-- **Commands → `Cmd`.** A step's list of shell command lines is joined and run
-  as a single `sh -c` script prefixed with `set -e`, so the step **stops at the
+- **Commands → `sh -c` script.** A step's list of shell command lines is joined
+  and run as a single script prefixed with `set -e`, so the step **stops at the
   first failing command** (the standard CI expectation). This requires `sh` in
   the image — so `scratch`/distroless images won't work (documented constraint).
+- **The runner owns the step's process.** The container's *entrypoint* is forced
+  to `sh -c` and the image's own `ENTRYPOINT` is ignored — images are step
+  *environments*, not applications. (Without this, an image like `alpine/git`,
+  whose entrypoint is `git`, would hijack the commands into `git sh -c …`.)
 - **Steps → containers + a shared volume.** Each step runs in its own container,
   but all of a job's steps mount the same Docker **named volume** at `/workspace`
   (their working directory). That is how a build step's output survives into a
@@ -127,6 +132,7 @@ workspace:
 | `steps`         | Ordered list of steps to run (required, at least one).        |
 | `steps[].image` | Container image reference for the step (required).            |
 | `steps[].user`  | Override the image's default user (`name`/`uid[:gid]`). Empty = image default (usually root). |
+| `steps[].env`   | Optional `{ "NAME": "value" }` map of environment variables set inside the step's container. |
 | `steps[].commands` | Ordered shell command lines to run in the step (required, at least one). |
 
 Unknown fields are rejected (strict parsing) so a typo fails loudly instead of
@@ -300,8 +306,9 @@ export GITHUB_TOKEN='ghp_...'     # optional — only needed for private repos
 ```
 
 Configuration (all via environment): `DATABASE_URL` is **required**;
-`GITHUB_TOKEN` is optional (needed only to read a spec from a private repo);
-`POLL_INTERVAL` defaults to `2s` (how long to wait after finding an empty queue).
+`GITHUB_TOKEN` is optional (needed only for private repos — it authenticates both
+the spec fetch and the checkout step's `git fetch`); `POLL_INTERVAL` defaults to
+`2s` (how long to wait after finding an empty queue).
 
 **What it does, per run:**
 
@@ -314,18 +321,23 @@ Configuration (all via environment): `DATABASE_URL` is **required**;
    commit* (via GitHub's contents API, pinned to the SHA so the spec matches the
    code that triggered the run) and attaches it to the run — filling the `spec`
    the webhook left `NULL`.
-3. **Execute** the spec through the same engine the CLI uses, recording steps and
-   the terminal status against the claimed run.
+3. **Check out the source.** An implicit `checkout` step is prepended to the
+   job (`alpine/git`, pinned tag): it `git fetch`es the exact commit SHA at
+   depth 1 into the shared `/workspace`, so the job's own steps operate on the
+   real source tree — not an empty volume. The token (if any) travels as a
+   container env variable referenced from the command as `$CICD_CHECKOUT_TOKEN`,
+   so it never appears in logs or the persisted spec; fetching by URL (rather
+   than configuring a remote) keeps it out of `.git/config` too. The persisted
+   spec stays exactly what the user authored — the recorded *steps* lead with
+   the synthetic step 0, the way real CI systems surface checkout.
+4. **Execute** the expanded spec through the same engine the CLI uses, recording
+   steps and the terminal status against the claimed run.
 
 A run that can't be resolved (no `.cicd.json`, bad JSON, unreachable repo) is
 marked `errored` rather than left stuck in `running`; one bad run never stops the
 worker.
 
-> **Deferred:** the engine runs steps against an **empty** shared workspace — the
-> worker does not yet check the repository *source* out into `/workspace`. So for
-> now a spec's steps must fetch what they need themselves; an implicit checkout
-> that populates the workspace at the commit is the natural next step. (Also
-> deferred: GitLab, whose webhook + fetch schemes differ from GitHub's.)
+> **Deferred:** GitLab, whose webhook + fetch schemes differ from GitHub's.
 
 ---
 
@@ -349,8 +361,8 @@ See `CLAUDE.md` for the full journal. Next up, roughly in order:
 3. ~~Webhook server: HMAC verification + idempotent run enqueueing.~~ ✅ done.
 4. ~~Worker: claim `queued` runs, resolve the job spec from the repo at the pushed
    commit, execute via the engine, record results.~~ ✅ done.
-5. Check the repository source out into the workspace at the pushed commit, so
-   steps operate on real code (the worker resolves the spec but not yet the tree).
+5. ~~Check the repository source out into the workspace at the pushed commit, so
+   steps operate on real code.~~ ✅ done (implicit checkout step).
 6. Frontend (React) — view runs, stream logs.
 7. Kubernetes deployment, then running jobs *as* pods (swap the translation
    layer only).
