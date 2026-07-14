@@ -135,7 +135,6 @@ being silently ignored.
 
 > **Security note (deferred, not fixed):** jobs run as the image's default user,
 > usually root — matching most CI tools. User namespaces / rootless Docker are
-> future work; see `CLAUDE.md`.
 
 ---
 
@@ -292,16 +291,3 @@ go build ./...      # must stay green
 Dependencies of note: the [Docker Engine SDK for Go](https://pkg.go.dev/github.com/docker/docker/client)
 (`ContainerCreate/Start/Wait/Logs/Remove`, `ImagePull`, `VolumeCreate/List/Remove`)
 and `pkg/stdcopy` for demultiplexing the container's combined stdout/stderr stream.
-
-## Roadmap
-
-See `CLAUDE.md` for the full journal. Next up, roughly in order:
-
-1. ~~Multi-step jobs sharing a workspace volume between steps.~~ ✅ done.
-2. ~~Persistence layer (Postgres) — job / step / run records.~~ ✅ done.
-3. ~~Webhook server: HMAC verification + idempotent run enqueueing.~~ ✅ done.
-4. Worker: claim `queued` runs, resolve the job spec from the repo at the pushed
-   commit, execute via the runner, record results.
-5. Frontend (React) — view runs, stream logs.
-6. Kubernetes deployment, then running jobs *as* pods (swap the translation
-   layer only).
