@@ -16,15 +16,22 @@ is deployable to a cluster.
 
 ```
 runner/              The job runner (this is the core deliverable)
-  main.go            CLI entry point + Ctrl-C / signal handling
+  main.go            CLI entry point + Ctrl-C / signal handling + store wiring
   spec.go            The job spec schema (our user-facing contract) + loader
   runner.go          The Docker translation layer (spec -> Docker Engine API)
+  record.go          The Recorder interface + no-op (persistence boundary)
   examples/          Sample job specs you can run
     hello.json       Happy path (single step, v1 flat form)
     failing.json     Demonstrates stop-on-failure + non-zero exit code
     workspace.json   Multi-step job sharing a workspace across two images
-WebhookServer/       HTTP webhook receiver (early scaffold)
-  server.go
+store/               Persistence layer (Postgres)
+  store.go           Connection pool, schema apply, run/step recording
+  schema.sql         Run/step tables (embedded and applied on connect)
+WebhookServer/       HTTP webhook receiver (GitHub push -> queued run)
+  main.go            Config, store wiring, graceful shutdown
+  webhook.go         The /webhook handler + payload parsing
+  signature.go       HMAC-SHA256 signature verification
+docker-compose.yml   Local Postgres for development
 CLAUDE.md            Design notes / project journal
 go.mod
 ```
@@ -128,7 +135,53 @@ being silently ignored.
 
 > **Security note (deferred, not fixed):** jobs run as the image's default user,
 > usually root — matching most CI tools. User namespaces / rootless Docker are
-> future work; see `CLAUDE.md`.
+
+---
+
+## Persistence (Postgres)
+
+Runs, their steps, and captured step logs can be recorded to Postgres so a run
+can be inspected after it finishes (and, later, streamed to a UI).
+
+Persistence is **opt-in**: set `DATABASE_URL` and the runner records the run;
+leave it unset and the runner behaves exactly as before, no database required.
+This keeps the CLI usable standalone while the webhook server and frontend that
+read these records are still being built.
+
+The `store` package owns the boundary. It speaks only in primitives (ids, names,
+status strings, log text), so it never imports the runner and the runner never
+imports a database driver — the same clean separation that keeps the job spec
+free of Docker. The schema (`store/schema.sql`) is embedded in the binary and
+applied on connect (`CREATE TABLE IF NOT EXISTS`), so there is no separate
+migration step yet.
+
+**Data model:**
+
+| Table   | One row per…      | Key columns                                                        |
+|---------|-------------------|-------------------------------------------------------------------|
+| `runs`  | job execution     | `status`, `exit_code`, `spec` (JSONB), `created/started/finished` |
+| `steps` | step within a run | `run_id`, `idx`, `image`, `status`, `exit_code`, `logs`           |
+
+**Status lifecycle** — runs: `queued → running → passed | failed | cancelled |
+errored`; steps additionally use `skipped` (an earlier step failed). `queued`
+is reserved for the webhook server; the CLI starts a run `running` immediately.
+`exit_code` is stored only for `passed`/`failed`, where it is meaningful, and is
+`NULL` otherwise.
+
+```sh
+# Start Postgres (see docker-compose.yml), then point the runner at it:
+docker compose up -d
+export DATABASE_URL='postgres://cicd:cicd@localhost:5432/cicd?sslmode=disable'
+
+./runner runner/examples/workspace.json      # this run is now recorded
+
+# Inspect what was persisted:
+psql "$DATABASE_URL" -c 'SELECT id, job_name, status, exit_code FROM runs;'
+psql "$DATABASE_URL" -c 'SELECT run_id, idx, name, status, exit_code FROM steps ORDER BY run_id, idx;'
+```
+
+If recording a run/step fails mid-run, the runner logs a warning and keeps
+executing — persistence never breaks a build.
 
 ---
 
@@ -138,6 +191,9 @@ being silently ignored.
 - A reachable **Docker daemon** to actually run jobs (the runner talks to it via
   the standard `DOCKER_HOST` environment; a local Docker Desktop / engine is
   fine). The runner builds without Docker, but running a job needs a daemon.
+- **Postgres** *(optional)* — only to persist runs. Set `DATABASE_URL` to enable
+  it; see [Persistence](#persistence-postgres). `docker compose up -d` brings up
+  a local instance.
 
 ---
 
@@ -169,14 +225,59 @@ first command, stops at `exit 7` (the third command never runs), and the runner
 exits `7`. `workspace.json`'s `test` step prints the line the `build` step wrote,
 proving the workspace persists across steps and across images.
 
-### Webhook server (scaffold)
+### Webhook server
+
+Receives GitHub **push** events, verifies their HMAC signature, and enqueues a
+`queued` run in Postgres for a worker to pick up later.
 
 ```sh
-./whserver          # listens on :8080, POST /webhook
+go build -o whserver ./WebhookServer
+
+export DATABASE_URL='postgres://cicd:cicd@localhost:5432/cicd?sslmode=disable'
+export WEBHOOK_SECRET='choose-a-long-random-string'   # must match the GitHub webhook secret
+./whserver                                            # listens on :8080, POST /webhook
 ```
 
-Currently decodes and logs GitHub/GitLab-style push payloads. Signature
-verification (`X-Hub-Signature-256`) and run enqueueing are next.
+Configuration (all via environment): `DATABASE_URL` and `WEBHOOK_SECRET` are
+**required** (fail-closed — no unauthenticated webhooks, nowhere to enqueue
+without a DB); `LISTEN_ADDR` defaults to `:8080`.
+
+**What it does with a request:**
+
+1. **Verify the signature.** GitHub signs each delivery with
+   `HMAC-SHA256(secret, body)` in the `X-Hub-Signature-256` header; the server
+   recomputes it over the raw body and compares in constant time. A bad or
+   missing signature is `401` — this is what stops anyone who knows the URL from
+   triggering runs.
+2. **Route by event type** (`X-GitHub-Event`): `ping` (sent when the webhook is
+   created) is acknowledged, other events are ignored, only `push` enqueues.
+3. **Enqueue idempotently.** Webhook delivery is *at-least-once*, so the same
+   push can arrive twice. The delivery's unique id (`X-GitHub-Delivery`) is
+   stored with a unique index; a repeat delivery is recognised and returns the
+   existing run instead of creating a duplicate (`200` vs `202`).
+
+A queued run records its **source** (repo, ref, commit SHA) but no job spec — a
+push carries a commit, not a pipeline definition. Resolving the spec (checking
+out the repo at that commit and reading its pipeline config) and actually
+running it is the **worker**, the next piece to build.
+
+**Test it locally** without GitHub, by signing a request the same way GitHub
+would:
+
+```sh
+BODY='{"ref":"refs/heads/main","after":"abc123","repository":{"full_name":"acme/app"}}'
+SIG="sha256=$(printf '%s' "$BODY" | openssl dgst -sha256 -hmac "$WEBHOOK_SECRET" | sed 's/^.* //')"
+
+curl -sS -X POST http://localhost:8080/webhook \
+  -H "X-GitHub-Event: push" \
+  -H "X-GitHub-Delivery: $(uuidgen)" \
+  -H "X-Hub-Signature-256: $SIG" \
+  -H "Content-Type: application/json" \
+  -d "$BODY"
+
+psql "$DATABASE_URL" -c \
+  'SELECT id, status, source, repo, ref, commit_sha FROM runs WHERE source = $$github$$;'
+```
 
 ---
 
@@ -190,14 +291,3 @@ go build ./...      # must stay green
 Dependencies of note: the [Docker Engine SDK for Go](https://pkg.go.dev/github.com/docker/docker/client)
 (`ContainerCreate/Start/Wait/Logs/Remove`, `ImagePull`, `VolumeCreate/List/Remove`)
 and `pkg/stdcopy` for demultiplexing the container's combined stdout/stderr stream.
-
-## Roadmap
-
-See `CLAUDE.md` for the full journal. Next up, roughly in order:
-
-1. ~~Multi-step jobs sharing a workspace volume between steps.~~ ✅ done.
-2. Persistence layer (Postgres) — job / step / run records.
-3. Webhook server: HMAC verification and run enqueueing (mind idempotency).
-4. Frontend (React) — view runs, stream logs.
-5. Kubernetes deployment, then running jobs *as* pods (swap the translation
-   layer only).

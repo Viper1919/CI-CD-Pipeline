@@ -1,13 +1,17 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"strings"
 	"time"
 
+	"github.com/Viper1919/CI-CD-Pipeline/store"
 	"github.com/docker/docker/api/types/container"
 	"github.com/docker/docker/api/types/filters"
 	"github.com/docker/docker/api/types/image"
@@ -41,21 +45,29 @@ const workspacePath = "/workspace"
 const stopTimeout = 5 * time.Second
 
 // Runner is the translation layer between the JobSpec (our schema) and the
-// Docker Engine API (Docker's schema). It owns a connected Docker client and
-// nothing else — construct it with NewRunner, and always Close it.
+// Docker Engine API (Docker's schema). It owns a connected Docker client and a
+// Recorder for persistence — construct it with NewRunner, and always Close it.
 type Runner struct {
 	cli *client.Client
+	rec Recorder
 }
 
 // NewRunner connects to the Docker daemon using the standard environment
 // (DOCKER_HOST, etc.), negotiating the API version so we don't hard-fail against
 // a daemon that is older or newer than the SDK we compiled with.
-func NewRunner() (*Runner, error) {
+//
+// rec receives run/step lifecycle events for persistence; pass nil to run
+// without a database — it is replaced by a no-op so the rest of the runner stays
+// unconditional.
+func NewRunner(rec Recorder) (*Runner, error) {
+	if rec == nil {
+		rec = nopRecorder{}
+	}
 	cli, err := client.NewClientWithOpts(client.FromEnv, client.WithAPIVersionNegotiation())
 	if err != nil {
 		return nil, fmt.Errorf("connecting to Docker daemon: %w", err)
 	}
-	return &Runner{cli: cli}, nil
+	return &Runner{cli: cli, rec: rec}, nil
 }
 
 // Close releases the underlying Docker client connection.
@@ -79,6 +91,26 @@ func (r *Runner) Close() error {
 // the volume — so teardown deliberately runs on a fresh context, see cleanup()
 // and removeWorkspace().
 func (r *Runner) Run(ctx context.Context, spec *JobSpec) (exitCode int, err error) {
+	// Record the run before anything else. rec is a local copy so that if
+	// persistence fails we can quietly downgrade to a no-op for the rest of this
+	// run without mutating the shared Runner. specJSON is the canonical v2 form.
+	rec := r.rec
+	specJSON, _ := json.Marshal(spec) // JobSpec has no custom marshaller; can't fail
+	runID, rerr := rec.RunStarted(ctx, spec.Name, specJSON)
+	if rerr != nil {
+		fmt.Fprintf(os.Stderr, "[runner] warning: could not record run start: %v\n", rerr)
+		rec = nopRecorder{}
+	}
+	// Finalise the run record on every exit path. Runs on a fresh context because
+	// ctx may already be cancelled (Ctrl-C), same reasoning as teardown. The
+	// named returns (exitCode, err) are read here to derive the terminal status.
+	defer func() {
+		status := terminalStatus(exitCode, err)
+		if ferr := rec.RunFinished(context.Background(), runID, status, exitCode); ferr != nil {
+			fmt.Fprintf(os.Stderr, "[runner] warning: could not record run finish: %v\n", ferr)
+		}
+	}()
+
 	// Reap containers and volumes left behind by a previous crashed/killed run
 	// before we start a new one, so they don't accumulate.
 	if containers, volumes, sweepErr := r.reapZombies(ctx); sweepErr != nil {
@@ -100,26 +132,73 @@ func (r *Runner) Run(ctx context.Context, spec *JobSpec) (exitCode int, err erro
 		fmt.Fprintf(os.Stderr, "\n[runner] step %d/%d %q (image %s)\n",
 			i+1, len(spec.Steps), stepLabel(step, i), step.Image)
 
-		code, err := r.runStep(ctx, step, volName)
-		if err != nil {
-			return -1, err
+		code, stepErr := r.runStep(ctx, rec, runID, i, step, volName)
+		if stepErr != nil {
+			return -1, stepErr
 		}
 		if code != 0 {
 			// Stop-on-failure across steps: a failed step aborts the job so later
-			// steps don't run against a half-built workspace.
+			// steps don't run against a half-built workspace. Record the remaining
+			// steps as skipped so the persisted run is a complete picture.
 			fmt.Fprintf(os.Stderr, "[runner] step %d %q failed (exit %d); skipping remaining steps\n",
 				i+1, stepLabel(step, i), code)
+			r.recordSkipped(rec, runID, spec.Steps[i+1:], i+1)
 			return code, nil
 		}
 	}
 	return 0, nil
 }
 
+// recordSkipped persists steps that never ran because an earlier step failed.
+// baseIdx is the job-order index of the first skipped step (skipped[0]).
+func (r *Runner) recordSkipped(rec Recorder, runID int64, skipped []Step, baseIdx int) {
+	for j, step := range skipped {
+		if err := rec.StepSkipped(context.Background(), runID, baseIdx+j, step.Name, step.Image); err != nil {
+			fmt.Fprintf(os.Stderr, "[runner] warning: could not record skipped step: %v\n", err)
+		}
+	}
+}
+
+// terminalStatus maps a step or run outcome onto a store status string. The
+// mapping is shared because a run's terminal state mirrors its decisive step:
+// cancelled (operator Ctrl-C), errored (infrastructure failure, no exit code),
+// or passed/failed by the exit code.
+func terminalStatus(exitCode int, err error) string {
+	switch {
+	case errors.Is(err, context.Canceled):
+		return store.StatusCancelled
+	case err != nil:
+		return store.StatusErrored
+	case exitCode == 0:
+		return store.StatusPassed
+	default:
+		return store.StatusFailed
+	}
+}
+
 // runStep runs a single step to completion in its own container mounting the
 // shared workspace, and returns the container's exit code. Everything specific
 // to one container's lifecycle (create, start, stream, wait, teardown) lives
 // here; Run owns the sequencing across steps.
-func (r *Runner) runStep(ctx context.Context, step Step, volName string) (int, error) {
+//
+// It also records the step: a "running" row on entry, updated to its terminal
+// state (with captured logs) via a deferred finaliser, so the record is written
+// on every exit path — including a Docker error or Ctrl-C.
+func (r *Runner) runStep(ctx context.Context, rec Recorder, runID int64, idx int, step Step, volName string) (code int, err error) {
+	stepID, serr := rec.StepStarted(ctx, runID, idx, step.Name, step.Image)
+	if serr != nil {
+		fmt.Fprintf(os.Stderr, "[runner] warning: could not record step start: %v\n", serr)
+		rec = nopRecorder{}
+	}
+	// Tee of the step's combined stdout+stderr, persisted with the step record.
+	var logs bytes.Buffer
+	defer func() {
+		status := terminalStatus(code, err)
+		if ferr := rec.StepFinished(context.Background(), stepID, status, code, logs.String()); ferr != nil {
+			fmt.Fprintf(os.Stderr, "[runner] warning: could not record step finish: %v\n", ferr)
+		}
+	}()
+
 	if err := r.ensureImage(ctx, step.Image); err != nil {
 		return -1, err
 	}
@@ -144,9 +223,10 @@ func (r *Runner) runStep(ctx context.Context, step Step, volName string) (int, e
 		return -1, fmt.Errorf("starting container: %w", err)
 	}
 
-	// Stream logs live. This blocks until the container's output stream closes
-	// (i.e. the container stops), which is also our signal that the step is over.
-	if err := r.streamLogs(ctx, id); err != nil && ctx.Err() == nil {
+	// Stream logs live, teeing a copy into the buffer above for persistence. This
+	// blocks until the container's output stream closes (i.e. the container
+	// stops), which is also our signal that the step is over.
+	if err := r.streamLogs(ctx, id, &logs); err != nil && ctx.Err() == nil {
 		// Only surface a streaming error if we weren't cancelled — on Ctrl-C the
 		// stream is expected to break.
 		fmt.Fprintf(os.Stderr, "[runner] warning: log streaming ended early: %v\n", err)
@@ -278,7 +358,10 @@ func buildCmd(commands []string) []string {
 // process's stdout/stderr in real time. Because the container has no TTY, the
 // log stream is multiplexed; stdcopy.StdCopy demultiplexes it back into the two
 // separate streams. Blocks until the stream closes (container exit) or ctx ends.
-func (r *Runner) streamLogs(ctx context.Context, id string) error {
+//
+// capture receives a copy of both streams (interleaved in write order) so the
+// step's output can be persisted; pass io.Discard to capture nothing.
+func (r *Runner) streamLogs(ctx context.Context, id string, capture io.Writer) error {
 	out, err := r.cli.ContainerLogs(ctx, id, container.LogsOptions{
 		ShowStdout: true,
 		ShowStderr: true,
@@ -289,7 +372,12 @@ func (r *Runner) streamLogs(ctx context.Context, id string) error {
 	}
 	defer out.Close()
 
-	_, err = stdcopy.StdCopy(os.Stdout, os.Stderr, out)
+	// Tee each demultiplexed stream to the terminal and into the capture buffer.
+	_, err = stdcopy.StdCopy(
+		io.MultiWriter(os.Stdout, capture),
+		io.MultiWriter(os.Stderr, capture),
+		out,
+	)
 	return err
 }
 

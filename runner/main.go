@@ -16,6 +16,8 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+
+	"github.com/Viper1919/CI-CD-Pipeline/store"
 )
 
 func main() {
@@ -42,7 +44,22 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	r, err := NewRunner()
+	// Persistence is opt-in: when DATABASE_URL is set the run is recorded to
+	// Postgres, otherwise the runner works exactly as before with no database.
+	// This keeps the CLI usable standalone while the rest of the pipeline (a
+	// webhook server enqueuing runs, a UI reading them back) is still being built.
+	var rec Recorder
+	if url := os.Getenv("DATABASE_URL"); url != "" {
+		st, err := store.Open(ctx, url)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "[runner] %v\n", err)
+			os.Exit(1)
+		}
+		defer st.Close()
+		rec = st
+	}
+
+	r, err := NewRunner(rec)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "[runner] %v\n", err)
 		os.Exit(1)
