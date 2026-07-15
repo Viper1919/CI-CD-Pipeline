@@ -1,5 +1,3 @@
-# Local design notes / project journal — kept out of version control.
-CLAUDE.md
 
 # Build artifacts — binaries are built with `go build`, not committed.
 /runner

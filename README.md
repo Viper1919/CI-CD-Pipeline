@@ -43,7 +43,6 @@ WebhookServer/       HTTP webhook receiver (GitHub push -> queued run)
   webhook.go         The /webhook handler + payload parsing
   signature.go       HMAC-SHA256 signature verification
 docker-compose.yml   Local Postgres for development
-CLAUDE.md            Design notes / project journal
 go.mod
 ```
 
@@ -151,7 +150,6 @@ being silently ignored.
 
 > **Security note (deferred, not fixed):** jobs run as the image's default user,
 > usually root — matching most CI tools. User namespaces / rootless Docker are
-> future work; see `CLAUDE.md`.
 
 ---
 
@@ -222,6 +220,18 @@ go build -o runner ./runner    # the CLI runner
 go build -o whserver ./WebhookServer
 go build -o worker ./worker
 ```
+
+> **The compiled binaries are not committed — only their source is.** The
+> `runner`, `whserver`, `worker`, and `apiserver` executables these commands
+> produce are build artifacts, excluded by `.gitignore` (`/runner`, `/whserver`,
+> `/apiserver`, …). The repository carries source, not builds; `go build`
+> regenerates the binaries on demand. Don't mistake the ignored **`/runner`
+> binary** at the repo root for the tracked **`runner/` source directory** right
+> next to it — the `.gitignore` pattern matches the binary, not the package. The
+> source is all present and tracked: the runner lives in `runner/` (CLI) +
+> `engine/` (the importable engine), and the webhook server in `WebhookServer/`
+> — see [Repository layout](#repository-layout). Build them with the commands
+> above; there is nothing to fetch separately.
 
 ## Run
 
@@ -403,18 +413,3 @@ Dependencies of note: the [Docker Engine SDK for Go](https://pkg.go.dev/github.c
 (`ContainerCreate/Start/Wait/Logs/Remove`, `ImagePull`, `VolumeCreate/List/Remove`)
 and `pkg/stdcopy` for demultiplexing the container's combined stdout/stderr stream.
 
-## Roadmap
-
-See `CLAUDE.md` for the full journal. Next up, roughly in order:
-
-1. ~~Multi-step jobs sharing a workspace volume between steps.~~ ✅ done.
-2. ~~Persistence layer (Postgres) — job / step / run records.~~ ✅ done.
-3. ~~Webhook server: HMAC verification + idempotent run enqueueing.~~ ✅ done.
-4. ~~Worker: claim `queued` runs, resolve the job spec from the repo at the pushed
-   commit, execute via the engine, record results.~~ ✅ done.
-5. ~~Check the repository source out into the workspace at the pushed commit, so
-   steps operate on real code.~~ ✅ done (implicit checkout step).
-6. ~~Read API + frontend (React) — view runs and their step logs.~~ ✅ done.
-7. ~~Kubernetes deployment (images + manifests, worker with dind sidecar).~~ ✅ done.
-8. Run jobs *as* Kubernetes pods instead of Docker containers — swap the
-   engine's translation layer, delete the dind sidecar, keep the job spec.
