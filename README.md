@@ -412,4 +412,3 @@ go build ./...      # must stay green
 Dependencies of note: the [Docker Engine SDK for Go](https://pkg.go.dev/github.com/docker/docker/client)
 (`ContainerCreate/Start/Wait/Logs/Remove`, `ImagePull`, `VolumeCreate/List/Remove`)
 and `pkg/stdcopy` for demultiplexing the container's combined stdout/stderr stream.
-
