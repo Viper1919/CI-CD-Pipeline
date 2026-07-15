@@ -1,0 +1,49 @@
+# The webhook receiver. Exposure to GitHub is cluster-specific and left out:
+# port-forward for local clusters, or put an Ingress/LoadBalancer in front of
+# the Service for real ones.
+apiVersion: v1
+kind: Service
+metadata:
+  name: whserver
+  namespace: cicd
+spec:
+  selector:
+    app: whserver
+  ports:
+    - port: 8080
+      targetPort: 8080
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: whserver
+  namespace: cicd
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: whserver
+  template:
+    metadata:
+      labels:
+        app: whserver
+    spec:
+      containers:
+        - name: whserver
+          image: cicd/whserver:latest
+          # For a local cluster loading images by hand (kind load / minikube
+          # image load); a registry-backed setup should pin real tags instead.
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8080
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: cicd-secrets
+                  key: database-url
+            - name: WEBHOOK_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: cicd-secrets
+                  key: webhook-secret

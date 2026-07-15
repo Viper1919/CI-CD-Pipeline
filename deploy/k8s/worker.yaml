@@ -1,0 +1,62 @@
+# The worker plus the Docker daemon it drives, as a Docker-in-Docker sidecar.
+#
+# The engine speaks the Docker Engine API, so a daemon has to live somewhere.
+# A dind sidecar keeps each worker's daemon private and self-contained — no
+# host socket mount — at the cost of a privileged container (dind cannot run
+# without it). This is a known, documented tradeoff of the current engine, and
+# exactly the piece the "run jobs as Kubernetes pods" translation-layer swap
+# eventually deletes: with pods as the backend, the sidecar and its privilege
+# go away entirely.
+#
+# Scaling out is just `kubectl scale`: N workers each claim distinct runs via
+# the store's FOR UPDATE SKIP LOCKED — no coordination needed.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: worker
+  namespace: cicd
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: worker
+  template:
+    metadata:
+      labels:
+        app: worker
+    spec:
+      containers:
+        - name: worker
+          image: cicd/worker:latest
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: DOCKER_HOST
+              value: tcp://localhost:2375
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: cicd-secrets
+                  key: database-url
+            - name: GITHUB_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: cicd-secrets
+                  key: github-token
+        - name: dind
+          image: docker:27-dind
+          securityContext:
+            privileged: true
+          env:
+            # Plain TCP on localhost only — the daemon is reachable solely from
+            # containers in this pod, so TLS between them buys nothing here.
+            - name: DOCKER_TLS_CERTDIR
+              value: ""
+          args: ["--host=tcp://0.0.0.0:2375"]
+          volumeMounts:
+            # Image cache and job containers live here; emptyDir means a pod
+            # restart starts clean (images re-pull), which is fine for CI.
+            - name: docker-graph
+              mountPath: /var/lib/docker
+      volumes:
+        - name: docker-graph
+          emptyDir: {}

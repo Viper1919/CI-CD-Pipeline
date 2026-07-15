@@ -1,10 +1,12 @@
-# Local design notes / project journal — kept out of version control.
-CLAUDE.md
 
 # Build artifacts — binaries are built with `go build`, not committed.
 /runner
 /whserver
+/apiserver
 WebhookServer/server
+
+# Filled-in cluster secrets — only the .example template is committed.
+deploy/k8s/secrets.yaml
 
 # macOS cruft
 .DS_Store

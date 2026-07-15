@@ -12,11 +12,13 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/signal"
 	"syscall"
 
+	"github.com/Viper1919/CI-CD-Pipeline/engine"
 	"github.com/Viper1919/CI-CD-Pipeline/store"
 )
 
@@ -26,18 +28,18 @@ func main() {
 		os.Exit(2)
 	}
 
-	spec, err := LoadJobSpec(os.Args[1])
+	spec, err := engine.LoadJobSpec(os.Args[1])
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "[runner] %v\n", err)
 		os.Exit(1)
 	}
 
-	// Wire Ctrl-C (SIGINT) and SIGTERM to context cancellation. 
+	// Wire Ctrl-C (SIGINT) and SIGTERM to context cancellation.
 
 	// Runner "autonomy" over teardown: instead of the shell killing us
 	// and orphaning the container, we
 	// catch the signal, cancel the context, and let deferred cleanup stop and
-	// remove the container ourselves. 
+	// remove the container ourselves.
 
 	// NotifyContext also restores default signal
 	// behaviour on a second Ctrl-C, so an impatient user can still force-quit.
@@ -48,7 +50,13 @@ func main() {
 	// Postgres, otherwise the runner works exactly as before with no database.
 	// This keeps the CLI usable standalone while the rest of the pipeline (a
 	// webhook server enqueuing runs, a UI reading them back) is still being built.
-	var rec Recorder
+	//
+	// The runner records progress against an *existing* run rather than creating
+	// one, so on the CLI path we insert the run here (running, with its spec) and
+	// hand its id to Run. With no database runID stays 0 and the recorder is a
+	// no-op, so the id is never read back.
+	var rec engine.Recorder
+	var runID int64
 	if url := os.Getenv("DATABASE_URL"); url != "" {
 		st, err := store.Open(ctx, url)
 		if err != nil {
@@ -57,16 +65,23 @@ func main() {
 		}
 		defer st.Close()
 		rec = st
+
+		specJSON, _ := json.Marshal(spec) // JobSpec has no custom marshaller; can't fail
+		runID, err = st.RunStarted(ctx, spec.Name, specJSON)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "[runner] %v\n", err)
+			os.Exit(1)
+		}
 	}
 
-	r, err := NewRunner(rec)
+	r, err := engine.NewRunner(rec)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "[runner] %v\n", err)
 		os.Exit(1)
 	}
 	defer r.Close()
 
-	exitCode, err := r.Run(ctx, spec)
+	exitCode, err := r.Run(ctx, runID, spec)
 	if err != nil {
 		// A transport/lifecycle failure (couldn't create, couldn't wait, was
 		// cancelled). Distinct from "the job ran and failed", which is reported

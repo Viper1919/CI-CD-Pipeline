@@ -1,13 +1,13 @@
-package main
+package engine
 
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"sort"
 	"strings"
 	"time"
 
@@ -86,21 +86,19 @@ func (r *Runner) Close() error {
 // step to exit non-zero aborts the remaining steps. That code is returned so the
 // process exit code reflects the failing step.
 //
+// The run must already exist and be marked running (the CLI's caller inserts it;
+// the worker claims a queued one) — Run records the run's *outcome* and its
+// steps, never creates the run. runID identifies that row; pass 0 when there is
+// no database (the recorder is then a no-op and the id is never read back).
+//
 // The passed ctx is the *cancellation* context (wired to Ctrl-C in main). When
 // it is cancelled we still need to talk to the daemon to remove containers and
 // the volume — so teardown deliberately runs on a fresh context, see cleanup()
 // and removeWorkspace().
-func (r *Runner) Run(ctx context.Context, spec *JobSpec) (exitCode int, err error) {
-	// Record the run before anything else. rec is a local copy so that if
-	// persistence fails we can quietly downgrade to a no-op for the rest of this
-	// run without mutating the shared Runner. specJSON is the canonical v2 form.
+func (r *Runner) Run(ctx context.Context, runID int64, spec *JobSpec) (exitCode int, err error) {
+	// rec is a local copy so that if a step record fails we can quietly downgrade
+	// to a no-op for the rest of this run without mutating the shared Runner.
 	rec := r.rec
-	specJSON, _ := json.Marshal(spec) // JobSpec has no custom marshaller; can't fail
-	runID, rerr := rec.RunStarted(ctx, spec.Name, specJSON)
-	if rerr != nil {
-		fmt.Fprintf(os.Stderr, "[runner] warning: could not record run start: %v\n", rerr)
-		rec = nopRecorder{}
-	}
 	// Finalise the run record on every exit path. Runs on a fresh context because
 	// ctx may already be cancelled (Ctrl-C), same reasoning as teardown. The
 	// named returns (exitCode, err) are read here to derive the terminal status.
@@ -313,9 +311,16 @@ func (r *Runner) ensureImage(ctx context.Context, ref string) error {
 // working directory, so commands operate on the shared tree by default.
 func (r *Runner) createContainer(ctx context.Context, step Step, volName string) (string, error) {
 	cfg := &container.Config{
-		Image:      step.Image,
-		User:       step.User, // empty => image default user
-		Cmd:        buildCmd(step.Commands),
+		Image: step.Image,
+		User:  step.User, // empty => image default user
+		// The runner owns the step's process: the entrypoint is forced to `sh -c`
+		// and the image's own ENTRYPOINT is ignored (the CI norm — an image like
+		// alpine/git, whose entrypoint is `git`, would otherwise hijack the
+		// command into `git sh -c ...`). Images are step *environments* here, not
+		// applications.
+		Entrypoint: []string{"sh", "-c"},
+		Cmd:        []string{buildScript(step.Commands)},
+		Env:        buildEnv(step.Env),
 		WorkingDir: workspacePath,
 		Labels: map[string]string{
 			labelKey: labelValue,
@@ -342,16 +347,30 @@ func (r *Runner) createContainer(ctx context.Context, step Step, volName string)
 	return resp.ID, nil
 }
 
-// buildCmd translates the user's list of shell command lines into Docker's Cmd.
+// buildScript translates the user's list of shell command lines into the single
+// script handed to `sh -c` (see the Entrypoint note in createContainer).
 //
 // Design decision (stop-on-failure semantics): the commands are joined with
-// newlines and prefixed with `set -e`, then run under a single `sh -c`. This
-// means the step halts at the first command that fails — the standard CI
-// expectation — rather than plowing on and reporting success. Requires `sh` in
-// the image.
-func buildCmd(commands []string) []string {
-	script := "set -e\n" + strings.Join(commands, "\n")
-	return []string{"sh", "-c", script}
+// newlines and prefixed with `set -e`. This means the step halts at the first
+// command that fails — the standard CI expectation — rather than plowing on and
+// reporting success. Requires `sh` in the image.
+func buildScript(commands []string) string {
+	return "set -e\n" + strings.Join(commands, "\n")
+}
+
+// buildEnv translates a step's env map into Docker's NAME=value list, sorted so
+// the container definition is deterministic for a given spec. nil in, nil out —
+// an image's own environment is inherited either way; these are additions.
+func buildEnv(env map[string]string) []string {
+	if len(env) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(env))
+	for name, value := range env {
+		out = append(out, name+"="+value)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // streamLogs follows the container's stdout/stderr and copies them to this

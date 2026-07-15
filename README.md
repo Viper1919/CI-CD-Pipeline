@@ -15,24 +15,34 @@ is deployable to a cluster.
 ## Repository layout
 
 ```
-runner/              The job runner (this is the core deliverable)
-  main.go            CLI entry point + Ctrl-C / signal handling + store wiring
-  spec.go            The job spec schema (our user-facing contract) + loader
+engine/              The job runner engine (the core deliverable; importable)
+  spec.go            The job spec schema (our user-facing contract) + parser
   runner.go          The Docker translation layer (spec -> Docker Engine API)
   record.go          The Recorder interface + no-op (persistence boundary)
+runner/              CLI over the engine (run a spec from a file)
+  main.go            Entry point + Ctrl-C / signal handling + store wiring
   examples/          Sample job specs you can run
     hello.json       Happy path (single step, v1 flat form)
     failing.json     Demonstrates stop-on-failure + non-zero exit code
     workspace.json   Multi-step job sharing a workspace across two images
+worker/              Executes queued runs (the webhook server's other half)
+  main.go            Config, store/engine wiring, the claim loop
+  worker.go          Claim -> resolve spec -> execute -> record (orchestration)
+  checkout.go        The implicit checkout step (repo tree -> /workspace)
+  resolver.go        Fetches the pipeline spec from the repo at the commit
+APIServer/           Read API: recorded runs/steps/logs as JSON (for the UI)
+  main.go            Config, store wiring, static file serving, shutdown
+  api.go             GET /api/runs and GET /api/runs/{id} handlers
+web/                 React frontend (Vite): run list + run detail with logs
+deploy/              Kubernetes deployment: multi-target Dockerfile + manifests
 store/               Persistence layer (Postgres)
-  store.go           Connection pool, schema apply, run/step recording
+  store.go           Connection pool, schema apply, run/step recording, claiming
   schema.sql         Run/step tables (embedded and applied on connect)
 WebhookServer/       HTTP webhook receiver (GitHub push -> queued run)
   main.go            Config, store wiring, graceful shutdown
   webhook.go         The /webhook handler + payload parsing
   signature.go       HMAC-SHA256 signature verification
 docker-compose.yml   Local Postgres for development
-CLAUDE.md            Design notes / project journal
 go.mod
 ```
 
@@ -69,12 +79,16 @@ boundary clean (`spec.go` knows nothing about Docker; `runner.go` does all the
 translating) is what will later let us swap the Docker backend for Kubernetes
 pods by rewriting only `runner.go`.
 
-Three concrete translation decisions worth knowing:
+Four concrete translation decisions worth knowing:
 
-- **Commands → `Cmd`.** A step's list of shell command lines is joined and run
-  as a single `sh -c` script prefixed with `set -e`, so the step **stops at the
+- **Commands → `sh -c` script.** A step's list of shell command lines is joined
+  and run as a single script prefixed with `set -e`, so the step **stops at the
   first failing command** (the standard CI expectation). This requires `sh` in
   the image — so `scratch`/distroless images won't work (documented constraint).
+- **The runner owns the step's process.** The container's *entrypoint* is forced
+  to `sh -c` and the image's own `ENTRYPOINT` is ignored — images are step
+  *environments*, not applications. (Without this, an image like `alpine/git`,
+  whose entrypoint is `git`, would hijack the commands into `git sh -c …`.)
 - **Steps → containers + a shared volume.** Each step runs in its own container,
   but all of a job's steps mount the same Docker **named volume** at `/workspace`
   (their working directory). That is how a build step's output survives into a
@@ -122,6 +136,7 @@ workspace:
 | `steps`         | Ordered list of steps to run (required, at least one).        |
 | `steps[].image` | Container image reference for the step (required).            |
 | `steps[].user`  | Override the image's default user (`name`/`uid[:gid]`). Empty = image default (usually root). |
+| `steps[].env`   | Optional `{ "NAME": "value" }` map of environment variables set inside the step's container. |
 | `steps[].commands` | Ordered shell command lines to run in the step (required, at least one). |
 
 Unknown fields are rejected (strict parsing) so a typo fails loudly instead of
@@ -201,9 +216,22 @@ executing — persistence never breaks a build.
 
 ```sh
 go build ./...                 # build everything
-go build -o runner ./runner    # just the runner
+go build -o runner ./runner    # the CLI runner
 go build -o whserver ./WebhookServer
+go build -o worker ./worker
 ```
+
+> **The compiled binaries are not committed — only their source is.** The
+> `runner`, `whserver`, `worker`, and `apiserver` executables these commands
+> produce are build artifacts, excluded by `.gitignore` (`/runner`, `/whserver`,
+> `/apiserver`, …). The repository carries source, not builds; `go build`
+> regenerates the binaries on demand. Don't mistake the ignored **`/runner`
+> binary** at the repo root for the tracked **`runner/` source directory** right
+> next to it — the `.gitignore` pattern matches the binary, not the package. The
+> source is all present and tracked: the runner lives in `runner/` (CLI) +
+> `engine/` (the importable engine), and the webhook server in `WebhookServer/`
+> — see [Repository layout](#repository-layout). Build them with the commands
+> above; there is nothing to fetch separately.
 
 ## Run
 
@@ -257,9 +285,8 @@ without a DB); `LISTEN_ADDR` defaults to `:8080`.
    existing run instead of creating a duplicate (`200` vs `202`).
 
 A queued run records its **source** (repo, ref, commit SHA) but no job spec — a
-push carries a commit, not a pipeline definition. Resolving the spec (checking
-out the repo at that commit and reading its pipeline config) and actually
-running it is the **worker**, the next piece to build.
+push carries a commit, not a pipeline definition. Resolving the spec at that
+commit and actually running it is the **worker** (below).
 
 **Test it locally** without GitHub, by signing a request the same way GitHub
 would:
@@ -278,6 +305,100 @@ curl -sS -X POST http://localhost:8080/webhook \
 psql "$DATABASE_URL" -c \
   'SELECT id, status, source, repo, ref, commit_sha FROM runs WHERE source = $$github$$;'
 ```
+
+### Worker
+
+The other half of the webhook server: it turns `queued` runs into executed ones.
+The webhook knows only *where* a run came from (repo + commit); the worker fills
+in the rest.
+
+```sh
+go build -o worker ./worker
+
+export DATABASE_URL='postgres://cicd:cicd@localhost:5432/cicd?sslmode=disable'
+export GITHUB_TOKEN='ghp_...'     # optional — only needed for private repos
+./worker                          # polls for queued runs and executes them
+```
+
+Configuration (all via environment): `DATABASE_URL` is **required**;
+`GITHUB_TOKEN` is optional (needed only for private repos — it authenticates both
+the spec fetch and the checkout step's `git fetch`); `POLL_INTERVAL` defaults to
+`2s` (how long to wait after finding an empty queue).
+
+**What it does, per run:**
+
+1. **Claim** one queued run atomically with `SELECT … FOR UPDATE SKIP LOCKED`,
+   flipping it to `running` in the same statement. This is what lets several
+   workers run at once against one database: each claims a distinct run, with no
+   external queue and no double-execution — scaling out is just running more
+   copies.
+2. **Resolve the spec.** It fetches `.cicd.json` from the repo *at the claimed
+   commit* (via GitHub's contents API, pinned to the SHA so the spec matches the
+   code that triggered the run) and attaches it to the run — filling the `spec`
+   the webhook left `NULL`.
+3. **Check out the source.** An implicit `checkout` step is prepended to the
+   job (`alpine/git`, pinned tag): it `git fetch`es the exact commit SHA at
+   depth 1 into the shared `/workspace`, so the job's own steps operate on the
+   real source tree — not an empty volume. The token (if any) travels as a
+   container env variable referenced from the command as `$CICD_CHECKOUT_TOKEN`,
+   so it never appears in logs or the persisted spec; fetching by URL (rather
+   than configuring a remote) keeps it out of `.git/config` too. The persisted
+   spec stays exactly what the user authored — the recorded *steps* lead with
+   the synthetic step 0, the way real CI systems surface checkout.
+4. **Execute** the expanded spec through the same engine the CLI uses, recording
+   steps and the terminal status against the claimed run.
+
+A run that can't be resolved (no `.cicd.json`, bad JSON, unreachable repo) is
+marked `errored` rather than left stuck in `running`; one bad run never stops the
+worker.
+
+> **Deferred:** GitLab, whose webhook + fetch schemes differ from GitHub's.
+
+### Read API + frontend
+
+The API server is the pipeline's read side: it serves recorded runs, steps, and
+logs out of Postgres as JSON, and the React frontend renders them.
+
+```sh
+go build -o apiserver ./APIServer
+export DATABASE_URL='postgres://cicd:cicd@localhost:5432/cicd?sslmode=disable'
+./apiserver                      # GET /api/runs, GET /api/runs/{id} on :8081
+```
+
+Two endpoints, both read-only: `GET /api/runs` (newest first, `?limit=` capped
+at 200) and `GET /api/runs/{id}` (the run, its stored spec, and its steps with
+logs — including the implicit checkout step). Databases errors stay in the
+operator's logs; the browser gets a generic 500.
+
+The frontend (`web/`) is a Vite + React app: a run list and a run detail page
+with per-step status, durations, and logs. It **polls every 2s** — runs and
+logs land in Postgres as jobs execute, so polling approximates live updates;
+replacing it with real streaming (SSE/WebSocket) is deferred until the engine
+itself streams logs.
+
+```sh
+cd web
+npm install
+npm run dev        # Vite dev server on :5173, proxying /api -> :8081
+```
+
+For production there is no second server: `npm run build`, then point the API
+server at the result and it serves both from one origin (so no CORS involved):
+
+```sh
+STATIC_DIR=web/dist ./apiserver
+```
+
+### Deploying to Kubernetes
+
+`deploy/` holds a multi-target `Dockerfile` (whserver / worker / apiserver —
+the apiserver image bakes the built frontend in) and `kubectl apply -k`-able
+manifests: Postgres as a StatefulSet, one Deployment per service, secrets from
+a gitignored copy of `secrets.example.yaml`. The worker pod carries a
+`docker:dind` sidecar as its private Docker daemon (privileged — a documented
+tradeoff that the future "run jobs as pods" backend swap eliminates). Workers
+scale with `kubectl scale` thanks to `FOR UPDATE SKIP LOCKED` claiming. See
+[`deploy/README.md`](deploy/README.md) for the walkthrough.
 
 ---
 
